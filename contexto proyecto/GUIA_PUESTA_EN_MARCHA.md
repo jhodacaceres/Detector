@@ -60,7 +60,7 @@ Tiempo aproximado: 45–60 minutos.
 4. **Herramientas → Monitor Serie**, a **115200** baudios.
 
 ✅ **Comprobación en el Monitor Serie:**
-- `=== Detector v3 ===` y el motivo del reinicio.
+- `=== Detector v4 · <fecha> (<cambios>) ===` y el motivo del reinicio. Si dice otra fecha, la placa tiene otra versión.
 - Cada segundo: `Temp: ... | Gas (V): ... | ... WiFi=ok`.
 - **No** aparecen líneas `[Supabase] ... HTTP 4xx`.
 - En Supabase → Table Editor → `registros` llegan filas nuevas cada unos 5 s, con `id_dispositivo = 1`.
@@ -102,7 +102,7 @@ Tiempo aproximado: 45–60 minutos.
 
    | Nombre | Valor |
    |---|---|
-   | `SUPABASE_URL` | `https://wvmvjwwggquhsvdabmng.supabase.co` |
+   | `SUPABASE_URL` | `https://<tu-proyecto>.supabase.co` (Supabase → Project Settings → API) |
    | `SUPABASE_SECRET_KEY` | la key `sb_secret_...` |
    | `ADMIN_PIN` | una frase de 8 caracteres o más (es el PIN del botón Reiniciar) |
    | `SUPABASE_PUBLISHABLE_KEY` | la key `sb_publishable_...` (la misma de `secrets.h`; activa los valores en vivo) |
@@ -115,7 +115,7 @@ Tiempo aproximado: 45–60 minutos.
 
 1. En la carpeta `Detector`: `git status`.
    **No** deben aparecer `secrets.h` ni `.env.local`.
-2. `git add -A` → `git commit -m "v3: seguridad, contingencias, agua y retención"` → `git push`.
+2. Antes de subir nada: `git status --short` y revisar que **no** aparezcan `secrets.h`, `.env*` ni comprimidos (`.rar`, `.zip`, `.7z`), que pueden llevar `secrets.h` adentro. Luego `git add` de los archivos revisados → `git diff --cached --name-only` (repetir la revisión) → `git commit` → `git push`.
 3. Vercel → **Deployments**: espera el estado **Ready**.
 
 ✅ **Comprobación:**
@@ -149,6 +149,21 @@ Haz el **checklist** de [`PLAN_CONTINGENCIAS.md`](PLAN_CONTINGENCIAS.md) (10 pun
 
 - **Botón Reiniciar:**
   - Con un PIN incorrecto → "PIN incorrecto".
-  - Con el PIN correcto → el ESP32 se reinicia en 5–10 s y el agua vuelve al 100 %.
+  - Con el PIN correcto → el ESP32 se reinicia en 5–10 s (la web ya no muestra el agua; el control de agua está desactivado con `CAUDAL_ML_POR_S = 0`).
 - **Sin WiFi:** apaga el router, acerca calor → las bombas y el buzzer funcionan igual. Al encender el router, llegan las alertas a Telegram con la hora real.
 - **Sin agua:** con `CAPACIDAD_ML = 100` y calor sostenido → bombas bloqueadas, aviso "🚱" y la web lo muestra. Luego vuelve a poner el valor real.
+
+---
+
+## Actualización v5 (2026-12-02): seguridad y funcionalidad
+
+Pasos completos y en orden en [`SEGURIDAD_Y_ESTANDARES.md`](SEGURIDAD_Y_ESTANDARES.md), sección 6:
+1. clave HMAC en Vault;
+2. ejecutar `supabase/migracion_v5.sql`;
+3. `HMAC_KEY` en `secrets.h`;
+4. subir `buscar_pin.ino` → "16/16 PASAN";
+5. subir `detector.ino` → título "Detector v5" y las dos líneas `AUTOPRUEBA`;
+6. desplegar la web.
+
+Si se sube el firmware v5 **sin** ejecutar la migración (o al revés), la base rechaza los envíos: hay que hacer los dos.
+

@@ -27,19 +27,20 @@ Un ESP32 con un MQ-7 **no es una alarma de CO certificada** (UL 2034 / EN 50291)
 | El LM35 se quema o se desconecta durante el incendio | 🔴 | `falla` (temperatura < 1 o > 125), Telegram "⚠️" y 2 pitidos por segundo | **Si las bombas estaban encendidas, siguen encendidas** (falla segura) | Asumir que el incendio continúa hasta comprobar lo contrario en persona | Cable del LM35 con protección térmica y alejado de la fuente de calor |
 | El incendio dura más de lo que alcanza el agua | 🔴 | Alerta `sin_agua` y Telegram "🚱" | Bombas bloqueadas para que no trabajen en seco | Extintor y evacuación. **No** reiniciar sin haber recargado | Dimensionar el depósito según la autonomía necesaria (ver la sección Agua) |
 | El fuego corta la luz o el WiFi | 🔴 | La web muestra "ESP32 sin enviar datos" | Sin red: el buzzer y las bombas siguen funcionando. Sin luz: **nada funciona** | Inspección en persona | UPS o power bank (sección Energía) |
-| **Falsa alarma por ruido eléctrico del LM35** (observado: la lectura salta entre 24 y 35 °C de un segundo a otro, con picos de 49–56 °C que generaron alertas de calor) | 🟠 | Alertas de calor y Telegram "🔥" sin calor real; temperatura errática en el Monitor Serie | La histéresis (45/43 °C) **no alcanza** contra picos aislados. **Sin filtro en el software, por decisión del proyecto** | Revisar el cableado del LM35 | Cables cortos o trenzados, LM35 lejos de los relés, bombas y antena del ESP32; capacitor de 0.1 µF entre OUT y GND del LM35 |
+| **Falsa alarma por ruido eléctrico del LM35** (observado: la lectura salta entre 24 y 35 °C de un segundo a otro, con picos de 49–56 °C que generaron alertas de calor) | 🟠 | Alertas de calor y Telegram "🔥" sin calor real; temperatura errática en el Monitor Serie | Desde el 2026-11-19, **mitigado por software**: mediana de 5 lecturas, calor con 3 lecturas seguidas y falla con antirrebote de 3 lecturas | Revisar el cableado del LM35. Una causa observada el 2026-11-16 fue el largo del cable de OUT; los saltos del 2026-11-19 (incluidos 197 y 314.5 °C) **siguen sin causa raíz comprobada** (posible contacto flojo; ver la tarea 11e) | Cable de OUT lo más corto posible o, si el LM35 va lejos, par trenzado (OUT con GND) y amortiguador R-C de **75 Ω en serie con 1 µF** de OUT a GND (hoja de datos de TI, figura 13). **No** poner un capacitor directo en OUT. Cable lejos de relés, bombas y antena del ESP32 |
 | Falsa alarma (cautín, secador o sol directo cerca del sensor) | 🟢 | Alerta `calor` sin fuego visible | La histéresis evita la oscilación | Alejar la fuente de calor; la alerta se normaliza sola | Ubicar el LM35 lejos de fuentes de calor que no sean de riesgo |
 
 ## 2. Gas (CO)
 
 | Escenario | Sev. | Detección | Respuesta automática | Procedimiento manual | Prevención |
 |---|---|---|---|---|---|
-| Fuga real de CO | 🔴 | MQ-7 > 1.5 V, buzzer continuo y Telegram "🚨" | Buzzer hasta bajar de 1.3 V | **Evacuar**, ventilar (abrir puertas y ventanas), **no** accionar interruptores ni llamas, cortar el gas desde afuera y llamar a emergencias | Revisar artefactos a gas; detector certificado como respaldo |
+| Fuga real de CO | 🔴 | MQ-7 > 0.60 V, buzzer continuo y Telegram "🚨" | Buzzer hasta bajar de 0.45 V | **Evacuar**, ventilar (abrir puertas y ventanas), **no** accionar interruptores ni llamas, cortar el gas desde afuera y llamar a emergencias | Revisar artefactos a gas; detector certificado como respaldo |
 | Gas durante los 60 s de precalentamiento | 🟠 | La web muestra "Precalentando" | **No hay alarma de gas** durante ese tiempo | Tras un reinicio, vigilar en persona el primer minuto | Reiniciar solo cuando haga falta |
-| Falsa alarma (alcohol, aerosoles, humedad, humo de cocina) | 🟢 | Alerta `gas` sin fuente de CO | Se normaliza sola al bajar de 1.3 V | Ventilar y confirmar el origen | No usar alcohol ni aerosoles cerca del sensor |
+| Falsa alarma (alcohol, aerosoles, humedad, humo de cocina) | 🟢 | Alerta `gas` sin fuente de CO | Se normaliza sola al bajar de 0.45 V | Ventilar y confirmar el origen | No usar alcohol ni aerosoles cerca del sensor |
 | MQ-7 degradado (lecturas en aire limpio que suben con el tiempo) | 🟡 | Historial en `registros_resumen` (`gas_min` creciente) | — | Revisar el umbral o cambiar el sensor | Revisión mensual de `gas_min` |
-| MQ-7 desconectado | 🟠 | `falla` (gas < 0.01 V), 2 pitidos por segundo y Telegram | — | Revisar el cable de AOUT y GPIO35 | Conectores firmes |
-| El MQ-7 no detecta (sensor dañado) | 🔴 | **Silenciosa**: no hay detección automática | — | Prueba periódica: acercar un **encendedor** al sensor y verificar que suba la lectura (es la prueba usada en el proyecto). El MQ-7 responde más al CO que al butano: si hace falta pasar 1.5, acercarlo más o concentrar humo de 2–3 fósforos apagados en un vaso boca abajo sobre el sensor | Prueba antes de cada demostración |
+| LM35 desconectado o sin salida (lectura fija en 14.2 °C, el piso del ADC) | 🟠 | `falla` tras 3 lecturas seguidas ≤ 14.5 °C (desde 2026-11-19), 2 pitidos por segundo y Telegram | — | Revisar los cables VCC, GND y OUT del LM35 | Conectores firmes. Si el ambiente real baja de ~14.5 °C, daría una falsa falla |
+| MQ-7 desconectado (**límite conocido: no se detecta por software**) | 🟠 | **Ninguna:** `gas < 0.01 V` nunca se cumple porque el ADC no baja de ~0.14 V, y el MQ-7 en aire limpio también lee 0.14 V. Se detecta solo con la **prueba manual del encendedor** (checklist, punto 6) | — | Revisar el cable de AOUT y GPIO35 | Conectores firmes |
+| El MQ-7 no detecta (sensor dañado) | 🔴 | **Silenciosa**: no hay detección automática | — | Prueba periódica: acercar un **encendedor** al sensor y verificar que suba la lectura (es la prueba usada en el proyecto). El MQ-7 responde más al CO que al butano: si no pasa de 0.60 V, acercarlo más o concentrar humo de 2–3 fósforos apagados en un vaso boca abajo sobre el sensor | Prueba antes de cada demostración |
 | Mal contacto del AOUT del MQ-7 (pasó el 2026-11-14) | 🟠 | **Silenciosa**: lectura fija (ej. 0.11) que no responde al humo; no se marca `falla` porque no baja de 0.01 | — | Sacar un momento el cable AOUT: si el valor no cambia, el cable no está en el D35 (vecino del D34 y del D32). Reasentarlo | Conectores firmes; revisar tras mover cables |
 | AOUT supera 3.3 V y daña el GPIO35 | 🟠 | Lecturas fijas o erráticas | — | Cambiar el ESP32 | Divisor 10k/20k y `FACTOR_DIVISOR_MQ7 = 1.5` |
 
@@ -62,7 +63,7 @@ Un ESP32 con un MQ-7 **no es una alarma de CO certificada** (UL 2034 / EN 50291)
 | Escenario | Sev. | Detección | Respuesta automática | Procedimiento manual | Prevención |
 |---|---|---|---|---|---|
 | Corte de luz | 🔴 | La web muestra "ESP32 sin enviar datos" | Al volver la luz: arranque seguro (bombas apagadas y buzzer apagado), 60 s de precalentamiento y depósito supuesto lleno | Verificar el nivel de agua; si se gastó, recargar | **UPS o power bank** con salida de 5 V y 2 A |
-| Caída de tensión al arrancar las bombas (*brownout*) (ocurrió el 2026-11-14 alimentando todo desde el USB de la PC) | 🟠 | Monitor Serie: "Motivo del reinicio: CAÍDA DE TENSIÓN", o caracteres raros repetidos (mensaje de arranque a 74880 baudios). El relé se activa un instante y se suelta | El ESP32 se reinicia (las bombas se apagan) | 1) Probar cada bomba sola: si una sola ya falla, está trabada o dañada. 2) Reasentar las conexiones del riel de 5 V y GND. 3) Usar el cargador de pared, **no el USB de la PC** | Cargador de **2 A o más** y capacitores de **470 µF** (entrada de la fuente) y **100 µF** (relé), ya puestos. Sin diodos flyback por decisión del proyecto (riesgo aceptado) |
+| Caída de tensión al arrancar las bombas (*brownout*) (ocurrió el 2026-11-14 alimentando todo desde el USB de la PC) | 🟠 | Monitor Serie: "Motivo del reinicio: CAÍDA DE TENSIÓN", o caracteres raros repetidos (mensaje de arranque a 74880 baudios). El relé se activa un instante y se suelta | El ESP32 se reinicia (las bombas se apagan) | 1) Probar cada bomba sola: si una sola ya falla, está trabada o dañada. 2) Reasentar las conexiones del riel de 5 V y GND. 3) Usar el cargador de pared, **no el USB de la PC** | Cargador de **5 V y 2 A** (en uso; alcanza solo si cada bomba consume ≤ ~370 mA, sin medir), capacitor de **470 µF** en la entrada y **diodos 1N4007** en cada bomba, ya puestos. Los de 100 µF y 47 µF se quitaron el 2026-11-19 |
 | Fuente quemada | 🟠 | La web muestra "sin datos" | — | Reemplazar la fuente | Fuente de calidad, sin cables adaptados flojos |
 
 ## 5. Red
@@ -166,14 +167,36 @@ Un ESP32 con un MQ-7 **no es una alarma de CO certificada** (UL 2034 / EN 50291)
 
 ---
 
+## Errores del usuario final (2026-12-02)
+
+Para quien recibe el sistema ya armado e instalado. Columnas: qué hace el usuario · qué pasa · cómo se detecta · qué hace el sistema solo · qué debe hacer la persona.
+
+| Error del usuario | Qué pasa | Cómo se detecta | Qué hace el sistema | Qué hacer |
+|---|---|---|---|---|
+| Desenchufa el equipo o apaga la regleta | Sin alarma local ni datos | Telegram "⚠️ SIN CONEXIÓN" a los 3 min (F4); la web avisa "sin datos recientes" | Al volver la energía arranca solo, recupera el estado de calor (F2) y avisa "✅ reconectado" | Volver a enchufar; dejarlo en un enchufe sin interruptor |
+| Corte de luz | Igual que el anterior | Igual | Igual | Esperar; para alarma sin luz haría falta una batería (hardware) |
+| No rellena el depósito | Las bombas giran en seco | A la vista (el caudal no está calibrado) | Las bombas trabajan 2 min y descansan 1 (F1): menos tiempo en seco | Revisar el depósito después de cada alarma de calor |
+| Cambia la contraseña del WiFi o el router | Sin datos ni Telegram; la alarma local sigue | Telegram "SIN CONEXIÓN" (F4) | Reintenta conectarse cada 30 s | Pedir que actualicen `secrets.h` y vuelvan a subir el firmware |
+| Pulsa **Reiniciar** en la web durante un incendio | El ESP32 se reinicia unos segundos | Mensaje en la web | Recupera el calor y vuelve a encender las bombas de inmediato (F2); el gas queda 60 s en precalentamiento | Usar Reiniciar solo después de recargar el depósito |
+| Olvida el PIN o lo escribe mal varias veces | No puede reiniciar desde la web | "PIN incorrecto"; tras 5 fallos, "Demasiados intentos" (S3) | Bloquea esa conexión 15 min | Esperar 15 min o reiniciar con el botón EN de la placa |
+| Comparte el PIN | Otros pueden reiniciar el equipo | Reinicios inesperados | Máximo 1 orden cada 30 s | Cambiar `ADMIN_PIN` en Vercel |
+| Tapa el sensor de gas o el de temperatura, o los mueve lejos del fuego | Detección tardía o nula | No se detecta solo | — | Dejar los sensores libres y cerca de la zona de riesgo |
+| Usa aerosoles, alcohol o cocina con humo cerca del MQ-7 | Falsa alarma de gas | Buzzer y Telegram de gas | Se apaga sola al bajar de 0.45 V | Ventilar; no usar aerosoles cerca del sensor |
+| Desconecta o golpea el LM35 | Sin medición de temperatura | Buzzer con 2 pitidos por segundo y Telegram de falla (piso del ADC + antirrebote) | Si las bombas estaban encendidas, siguen con el ciclo 2/1 | Revisar el cable del sensor |
+| Silencia Telegram o sale del grupo | No le llegan los avisos | — (el sistema no sabe si el mensaje se leyó) | Sigue enviando | Mantener el chat activo con notificaciones |
+| Ignora el buzzer | — | — | El buzzer sigue sonando mientras dure el gas o la falla | Atender siempre el buzzer: es la alarma principal |
+| Moja la electrónica o la deja cerca del agua de las bombas | Cortocircuito o reinicios | Reinicios ("Motivo del reinicio") o equipo apagado | — | Mantener mangueras y depósito lejos de la placa |
+| Abre la web desde un enlace falso o publica la dirección | Puede escribir el PIN en una página falsa | — | La web real solo funciona en su dirección de Vercel con HTTPS (HSTS, S4) | Guardar la dirección en favoritos; no escribir el PIN en otros sitios |
+| Confía en los valores "en vivo" para decidir | Podrían ser falsos (canal público) | La web dice "en vivo (sin verificar)" | Si la base tiene una alarma reciente, la muestra igual (S2, alternativa) | Ante la duda, mirar el equipo y el buzzer |
+
 ## Checklist antes de cada demostración
 
 1. [ ] Depósito lleno y sin fugas; mangueras lejos de la electrónica.
-2. [ ] Cargador de pared de 2 A o más en el riel (no el USB de la PC); capacitores de 470 µF, 100 µF (×2) y 47 µF en su lugar.
+2. [ ] Cargador de pared de 2 A o más en el riel (no el USB de la PC); capacitor de 470 µF y diodos de las bombas en su lugar; tierra en estrella según `ESP32/armado_detector.html`.
 3. [ ] Monitor Serie: "Motivo del reinicio" normal (no brownout ni watchdog).
 4. [ ] WiFi conectado ("WiFi=ok") y la web muestra "Sistema normal".
-5. [ ] Temperatura coherente con el ambiente (recordar que las fórmulas en uso miden alrededor de un 20 % de menos).
-6. [ ] Gas: tras 2–3 min encendido, lectura estable en aire limpio (~0.11); encendedor cerca del sensor → la lectura sube y, al pasar 1.5, `gas=1` y buzzer continuo; al retirarlo se apaga por debajo de 1.3. Si no llega a 1.5: humo de 2–3 fósforos en un vaso sobre el sensor.
+5. [ ] Temperatura coherente con el ambiente (desde el 2026-11-19 la fórmula es `mV / 10`: valor real).
+6. [ ] Gas: tras 2–3 min encendido, lectura estable en aire limpio (~0.14 V reales desde 2026-11-19); encendedor cerca del sensor → la lectura sube y, al pasar 0.60, `gas=1` y buzzer continuo; al retirarlo se apaga por debajo de 0.45. Si no llega a 0.60: humo de 2–3 fósforos en un vaso sobre el sensor.
    Calor (punto 7): el encendedor también sirve, **sin que la llama toque el LM35 ni los cables**.
 7. [ ] Calor: acercar una fuente de calor → bombas encendidas y Telegram "🔥". Al retirarla se apagan por debajo de 43 °C.
 8. [ ] Telegram: `select public.enviar_telegram('prueba');` llega a todos los chats.

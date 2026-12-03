@@ -27,7 +27,8 @@ module.exports = async function handler(req, res) {
 
   const cfg = configuracion();
   if (!cfg) {
-    return res.status(503).json({ error: "Servidor sin configurar: faltan SUPABASE_URL o SUPABASE_SECRET_KEY en Vercel" });
+    console.error("Configuración incompleta: faltan SUPABASE_URL o SUPABASE_SECRET_KEY");
+    return res.status(503).json({ error: "Servicio no disponible" });   // S5: sin detalles para el cliente
   }
 
   try {
@@ -54,6 +55,6 @@ module.exports = async function handler(req, res) {
     });
   } catch (error) {
     console.error(error);
-    return res.status(503).json({ error: "No se pudo consultar la base de datos" });
+    return res.status(503).json({ error: "Servicio no disponible" });
   }
 };

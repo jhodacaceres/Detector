@@ -6,6 +6,12 @@
 # Credenciales del ESP32
 ESP32/detector/secrets.h
 
+# Comprimidos y carpetas locales: pueden llevar secrets.h dentro sin que se note
+*.rar
+*.zip
+*.7z
+ESP32/proteus/
+
 # Respaldos de la base (contienen datos)
 respaldos/
 

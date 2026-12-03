@@ -16,3 +16,7 @@
 
 // Token del dispositivo: se genera con supabase/configuracion_manual.sql (paso 1)
 #define DEVICE_TOKEN  "PEGAR_AQUI_EL_TOKEN_DEL_DISPOSITIVO"
+
+// S6 (v5): clave de firma HMAC. Aleatoria, 32+ caracteres, distinta del token.
+// La MISMA clave va en Supabase Vault como "hmac_dispositivo_<id>" (supabase/migracion_v5.sql, paso 0).
+#define HMAC_KEY      "PEGAR_AQUI_LA_CLAVE_HMAC"

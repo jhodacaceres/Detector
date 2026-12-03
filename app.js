@@ -28,6 +28,10 @@ const TEXTO_ALERTA = {
 let ultimoDato = null;   // se conserva si la consulta falla
 let consultando = false;
 let ultimoVivo = 0;      // Date.now() del último valor en vivo recibido
+// 2026-11-19: con el canal en vivo la franja usa la hora de llegada, así que no se veía que la base
+// dejara de guardar datos (pasó con un registro rechazado que bloqueó los envíos). Se guarda
+// cuánto tiene el último registro de la base para avisarlo aunque haya valores en vivo.
+let retrasoBase = 0;     // ms de antigüedad del último registro guardado (según la hora del servidor)
 
 
 async function leerDatos() {
@@ -47,13 +51,16 @@ async function leerDatos() {
     }
 
     ultimoDato = datos.ultimo;
+    const referencia = datos.servidor ? new Date(datos.servidor).getTime() : Date.now();
+    retrasoBase = referencia - new Date(datos.ultimo.fecha).getTime();
     mostrarAlertas(datos.alertas || []);
     // Con valores en vivo recientes no se pisa la pantalla con el dato guardado (más viejo)
     if (!hayVivo()) {
       mostrar(datos.ultimo);
       actualizarFranja(datos.ultimo, datos.servidor);
     }
-    conexion(hayVivo() ? "Conectado · en vivo" : "Conectado", true);
+    conexion(hayVivo() ? "Conectado · en vivo (sin verificar)" : "Conectado", true);
+    if (hayVivo()) avisarBaseAtrasada();
 
   } catch (error) {
     console.error(error);
@@ -150,10 +157,28 @@ function mostrarVivo(p) {
     fecha: new Date().toISOString()
   };
   if (!Number.isFinite(Number(d.lectura_temperatura)) || !Number.isFinite(Number(d.lectura_gas))) return;
+  // S2 (alternativa, 2026-12-02): el canal en vivo es público (Supabase solo permite canales
+  // privados con sesión iniciada), así que alguien podría enviar valores falsos. Se descartan
+  // valores imposibles y, si la base (firmada por el ESP32) tiene una alarma reciente, la alarma
+  // se muestra aunque el valor en vivo diga "normal": un valor falso no puede ocultar un peligro.
+  if (Math.abs(Number(d.lectura_temperatura)) > 300 || Number(d.lectura_gas) < 0 || Number(d.lectura_gas) > 5) return;
+  if (ultimoDato && retrasoBase <= MAX_ANTIGUEDAD) {
+    for (const k of ["calor", "gas", "falla", "sin_agua"]) d[k] = d[k] || !!ultimoDato[k];
+  }
   ultimoVivo = Date.now();
   mostrar(d, true);
   actualizarFranja(d, d.fecha);
-  conexion("Conectado · en vivo", true);
+  avisarBaseAtrasada();
+  conexion("Conectado · en vivo (sin verificar)", true);
+}
+
+// Con valores en vivo: si la base no guarda datos hace más de MAX_ANTIGUEDAD, se avisa.
+// No pisa un aviso grave (gas, calor, falla, sin agua): esos tienen prioridad.
+function avisarBaseAtrasada() {
+  if (retrasoBase <= MAX_ANTIGUEDAD || $("franja").className === "grave") return;
+  const s = Math.round(retrasoBase / 1000);
+  const texto = s < 120 ? `${s} s` : `${Math.round(s / 60)} min`;
+  franja(`En vivo, pero la base no guarda datos desde hace ${texto}: revisar el Monitor Serie del ESP32`, "aviso");
 }
 
 
@@ -178,7 +203,7 @@ function mostrar(d, enVivo = false) {
                                 : activas ? "BOMBAS ACTIVAS" : "En espera (se activan sobre 45 °C)";
 
   // --- Hora de la lectura ---
-  $("actualizado").textContent = (enVivo ? "En vivo · " : "Última lectura guardada: ") +
+  $("actualizado").textContent = (enVivo ? "En vivo (sin verificar) · " : "Última lectura guardada: ") +
     new Date(d.fecha).toLocaleString("es-BO", { timeZone: ZONA });
 }
 

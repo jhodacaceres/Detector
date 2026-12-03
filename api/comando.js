@@ -7,12 +7,42 @@ const { configuracion, consultar } = require("./_supabase");
 const PIN_MIN = 8;            // PIN corto = fácil de adivinar
 const ESPERA_MIN_S = 30;      // anti-abuso entre comandos
 const VIGENCIA_S = 120;       // el ESP32 ignora comandos más viejos
+// S3 (2026-12-02): límite de intentos guardado en la base (tabla intentos_pin, migracion_v5.sql).
+// En memoria no sirve: Vercel reinicia las funciones y el contador se pierde.
+const VENTANA_MIN = 15;       // minutos que se miran hacia atrás
+const MAX_POR_IP = 5;         // fallos por IP en la ventana
+const MAX_GLOBAL = 30;        // fallos totales en la ventana (frena ataques desde muchas IP)
 
 function pinCorrecto(recibido, esperado) {
   // Comparación en tiempo constante (hash para igualar longitudes)
   const a = crypto.createHash("sha256").update(String(recibido)).digest();
   const b = crypto.createHash("sha256").update(String(esperado)).digest();
   return crypto.timingSafeEqual(a, b);
+}
+
+// IP del cliente según Vercel (documentación de cabeceras de Vercel). Se guarda solo su SHA-256.
+function hashIp(req) {
+  const h = req.headers || {};
+  const ip = String(h["x-vercel-forwarded-for"] || h["x-real-ip"] || h["x-forwarded-for"] || "desconocida")
+    .split(",")[0].trim();
+  return crypto.createHash("sha256").update(ip).digest("hex");
+}
+
+async function contarFallos(cfg, ipHash) {
+  const desde = new Date(Date.now() - VENTANA_MIN * 60000).toISOString();
+  const opciones = { method: "HEAD", headers: { Prefer: "count=exact" } };
+  const contar = async (filtro) => {
+    const r = await fetch(cfg.url + "/rest/v1/intentos_pin?select=id&creado=gte." + encodeURIComponent(desde) + filtro, {
+      ...opciones,
+      headers: { apikey: cfg.key, ...(cfg.key.startsWith("eyJ") ? { Authorization: "Bearer " + cfg.key } : {}), ...opciones.headers },
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!r.ok) throw new Error("Supabase HTTP " + r.status);
+    const rango = r.headers.get("content-range") || "*/0";   // "0-4/5" o "*/0"
+    return Number(rango.split("/")[1]) || 0;
+  };
+  const [porIp, global] = await Promise.all([contar("&ip_hash=eq." + ipHash), contar("")]);
+  return { porIp, global };
 }
 
 module.exports = async function handler(req, res) {
@@ -25,15 +55,32 @@ module.exports = async function handler(req, res) {
   const cfg = configuracion();
   const adminPin = process.env.ADMIN_PIN;
   if (!cfg || !adminPin || adminPin.length < PIN_MIN) {
-    return res.status(503).json({
-      ok: false,
-      mensaje: `Servidor sin configurar: faltan variables o ADMIN_PIN tiene menos de ${PIN_MIN} caracteres`
-    });
+    console.error(`Configuración incompleta: faltan variables o ADMIN_PIN tiene menos de ${PIN_MIN} caracteres`);
+    return res.status(503).json({ ok: false, mensaje: "Servicio no disponible" });   // S5: sin detalles
   }
 
   const pin = req.body && typeof req.body.pin === "string" ? req.body.pin : "";
+  const ipHash = hashIp(req);
+
+  // S3: antes de comparar el PIN se revisa si esta IP (o el total) superó el límite.
+  // Si la base no responde, se rechaza (falla cerrada): sin límite no se acepta ningún PIN.
+  try {
+    const { porIp, global } = await contarFallos(cfg, ipHash);
+    if (porIp >= MAX_POR_IP || global >= MAX_GLOBAL) {
+      return res.status(429).json({ ok: false, mensaje: `Demasiados intentos. Espera ${VENTANA_MIN} minutos.` });
+    }
+  } catch (error) {
+    console.error(error);
+    return res.status(503).json({ ok: false, mensaje: "Servicio no disponible" });
+  }
+
   if (!pinCorrecto(pin, adminPin)) {
-    await new Promise((r) => setTimeout(r, 1000));   // frena intentos por fuerza bruta
+    try {
+      await consultar(cfg, "intentos_pin", {
+        method: "POST", headers: { Prefer: "return=minimal" }, body: JSON.stringify({ ip_hash: ipHash })
+      });
+    } catch (error) { console.error(error); }
+    await new Promise((r) => setTimeout(r, 1000));   // además frena cada intento
     return res.status(401).json({ ok: false, mensaje: "PIN incorrecto" });
   }
 
@@ -64,6 +111,6 @@ module.exports = async function handler(req, res) {
     });
   } catch (error) {
     console.error(error);
-    return res.status(503).json({ ok: false, mensaje: "No se pudo registrar la orden" });
+    return res.status(503).json({ ok: false, mensaje: "Servicio no disponible" });
   }
 };

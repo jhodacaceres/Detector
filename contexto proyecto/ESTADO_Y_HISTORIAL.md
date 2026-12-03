@@ -3,7 +3,8 @@
 > Documento de entrada para retomar el proyecto (personas o IA).
 > Resume **qué es**, **cómo está hoy**, **qué se decidió y por qué**, **qué se hizo** y **qué falta**.
 > Sin credenciales: los valores reales están solo en `ESP32/detector/secrets.h`, `.env.local` y Vercel, todos fuera de git.
-> Última actualización: 2026-11-13.
+> Última actualización: 2026-11-16.
+> Las tareas pendientes, con la prueba que cierra cada una, están en [`../tareas.md`](../tareas.md).
 
 **Documentos relacionados** (detalle técnico):
 
@@ -43,8 +44,8 @@ Navegador ─▶ Vercel /api (secret key oculta) ─┘   · GitHub Actions keep
 
 | Tema | Decisión | Motivo |
 |---|---|---|
-| **Fórmulas de los sensores** | Se mantienen **exactas**: `((analogReadMilliVolts(pin) * 3.3) / 4095.0)`, `× 100` para la temperatura | Decisión del proyecto. Se sabe que miden alrededor de un 20 % de menos (la conversión se aplica dos veces); los umbrales están en esa misma escala |
-| **Gas** | En **voltios**, alarma > 1.5 V (se apaga < 1.3 V) | Igual que el código original; no se usa Rs/R0 |
+| **Fórmulas de los sensores** | Temperatura: **`mV / 10`** desde el 2026-11-19 (pedido del usuario). Gas: **`mV / 1000`** (V reales) desde el mismo día | La fórmula vieja aplicaba la conversión dos veces (80.6 % del real). Con la nueva, `TEMP_ON = 45` son 45 °C reales. Umbral de gas elegido midiendo (fila siguiente) |
+| **Gas** | En **voltios**, alarma > **0.60 V** (se apaga < **0.45 V**) desde el 2026-11-19; antes 1.5/1.3 en la escala vieja | Medido: reposo 0.14 V, encendedor 0.94–1.13 V. Umbral de demostración, no ppm de CO; no se usa Rs/R0 |
 | **Calor** | Bombas > 45 °C (se apagan < 43 °C) | Histéresis para que el relé no oscile |
 | **Agua** | **Sin depósito fijo** (desde el 2026-11-14): la web ya no muestra el agua, solo el estado de las bombas. El firmware conserva el control de agua, **desactivado** con `CAUDAL_ML_POR_S = 0`; solo bloquearía las bombas si se vuelve a calibrar. La base no cambia (`agua_ml` queda vacío) | Ya no hay un depósito de capacidad conocida |
 | **Caudal** | **No se asume**: `CAUDAL_ML_POR_S = 0` (sin calibrar) hasta medirlo. Mientras tanto, bombas sin límite y vigilancia del depósito a la vista | No se pudo medir; un valor inventado daría un control falso |
@@ -132,7 +133,59 @@ Navegador ─▶ Vercel /api (secret key oculta) ─┘   · GitHub Actions keep
 - **Verificado:** prueba de punta a punta contra el proyecto real (un cliente con el formato de la web y otro con el del firmware): unión al canal, `mirando` → `lectura` recibida.
 - `buscar_pin.ino` ahora es un menú: `w` = prueba de WiFi (lee `secrets.h` sin copiarlo), `0` = pines en LOW, número = probar ese pin.
 
+### Etapa 7: verificación de la base y diagnóstico del LM35 (2026-11-15 y 2026-11-16)
+- **Revisión de supuestos:** se creó `tareas.md` (raíz del proyecto) con todas las tareas pendientes. Cada una indica la prueba que la cierra.
+- **Push:** commit `eead080 actualización` en `origin/main`. Verificado que no incluye `secrets.h` ni `.env.local`.
+- **v4 verificada en Supabase** (consultas en el SQL Editor):
+  - Tablas: no existe `registros_archivo`; `dispositivos` tiene `capacidad_ml`, `caudal_ml_por_s`, `reserva_ml` y `num_bombas`; `registros_resumen` tiene `id` y FK a `dispositivos`.
+  - Funciones (9): `confirmar_comando`, `crear_alerta`, `enviar_telegram`, `mantenimiento_registros`, `notificar_alerta`, `obtener_comando`, `registrar_lectura`, `revisar_espacio_bd` y `uso_bd`. `registrar_lectura` tiene 14 parámetros y `mantenimiento_registros(p_dias)` tiene **1** (la v3 tenía 2): es la versión v4.
+  - Triggers activos: `registros.trg_crear_alerta` y `alertas.trg_notificar_alerta`.
+  - RLS activo en las 5 tablas, **0 policies** y ningún permiso de tabla para `anon` ni `authenticated`. Por eso el panel Policies muestra "API DISABLED" y "custom Data API permissions": es lo esperado.
+  - `anon` solo puede ejecutar `registrar_lectura`, `obtener_comando` y `confirmar_comando`.
+  - Cron: `mantenimiento-registros` (`0 7 * * *`) y `control-espacio-bd` (`0 12 * * *`).
+  - ⚠️ No pulsar "Set up trigger" en el panel Policies: modificaría la base, que está congelada.
+- **Variables de Vercel:** el usuario confirmó que están cargadas (no se revisaron una por una).
+- **Detector sin WiFi:** en los logs del 2026-11-16 aparece `WiFi=sin conexión` y `[Red] Aún no se ha guardado ningún dato`. El usuario no estaba en su casa; no está confirmado si la red de `secrets.h` estaba disponible. **No hay prueba de que el ESP32 guarde datos hoy.**
+- **Diagnóstico del ruido del LM35** con `buscar_pin.ino` (prueba solo del LM35: WiFi apagado, todo lo demás desconectado, ESP32 por USB de la PC y LM35 alimentado desde VIN):
+
+  | Montaje | Variación en 1 s (20 lecturas) | Salto en 10 s |
+  |---|---|---|
+  | Cables de 30 cm | 64–246 mV | 5.6–20.5 °C |
+  | Cables cortos, OUT lejos del GPIO34 | 13–86 mV | 1.5–4.4 °C |
+  | **OUT junto al GPIO34** | **18–38 mV** | **1.05–1.93 °C** |
+
+  - **Causa observada (3 corridas; no explica los saltos del 2026-11-19, ver la etapa 8):** el ruido entra por el **cable de OUT**. El sensor funciona bien (~22 °C estables con la fórmula del proyecto). Un LM35 nuevo tendría el mismo problema con el mismo cable.
+  - Descartados: WiFi, bombas, relés, buzzer, MQ-7 y el conflicto ADC2/WiFi (el GPIO34 es ADC1).
+  - Con el cable largo, el mínimo chocaba en ~142 mV. Podría ser el límite inferior del ADC (sin verificar en la documentación de Espressif).
+- **Hoja de datos del LM35** (TI, SNIS159H, revisión de diciembre de 2017):
+  - Alimentación de 4 a 30 V. Rango: −55 a 150 °C **solo el LM35 metálico**; en plástico TO-92 vienen el LM35C/CA (−40 a 110 °C) y el LM35D (desde 0 °C, ~100 °C). Corregido el 2026-11-17; la variante del sensor actual no está verificada.
+  - **Fuente (2026-11-17):** el cargador de pared es de **5 V y 0.7 A**, no "2 A o más" como dice la planilla. Se comprará uno de 2 A o más.
+  - Por sí solo soporta **50 pF** de carga (sección 8.1.1). Con cables o cargas mayores: resistencia de 2 kΩ en serie (figura 12) o amortiguador R-C de **75 Ω en serie con 1 µF** (o 0.2 µF) de OUT a GND (figura 13).
+  - Con relés, motores o radios cerca recomienda el capacitor entre VCC y GND más el amortiguador R-C. En sus ejemplos de sensor remoto usa par trenzado.
+  - **Corrige una recomendación anterior** de esta documentación: "100 nF directo entre OUT y GND" es justo la carga capacitiva que el LM35 no soporta sin la resistencia en serie.
+- **Montaje final:** el LM35 irá lejos del ESP32, cerca del fuego, para no dañar los demás componentes. Plan: cable UTP (OUT trenzado con GND), amortiguador 75 Ω + 1 µF junto al sensor y cable lejos de relés y bombas. Compra prevista el 2026-11-17, junto con los diodos 1N4007 y un LM35 de repuesto.
+- **Diodos flyback:** cambia la decisión. Ya no son "riesgo aceptado": el usuario decidió comprarlos.
+- **`buscar_pin.ino` contiene ahora la prueba del LM35.** La versión de menú (WiFi y pines) está en git, en el commit `eead080`. Al terminar las pruebas, volver a cargar `ESP32/detector/detector.ino`.
+
 ---
+
+### Etapa 8: fórmulas reales, filtros y armado en estrella (2026-11-19)
+
+- **Armado:** tierra en estrella (GND de señal, GND de potencia y punto ★ en el − del cargador); cargador de 5 V y 2 A; se quitaron los capacitores de 100 µF (relé y buzzer) y de 47 µF (LM35); amortiguador 67 Ω + 1 µF según la figura 13 de TI.
+- **Pruebas en `buscar_pin.ino`:** el gas no mueve la temperatura; el WiFi tampoco; las bobinas de los relés y el buzzer tampoco; **las bombas** dan ≈ −5 mV de promedio y caídas sueltas de una lectura.
+- **Firmware (pedido o aprobado por el usuario):** temperatura `mV / 10` y gas `mV / 1000` (la fórmula vieja daba el 80.6 %); umbral de gas 0.60/0.45 V medido con encendedor; mediana de 5 lecturas; calor con 3 lecturas seguidas (verificado en placa); descarte del registro si la base responde 400 (un 314.5 °C bloqueaba todos los envíos); temperatura limitada a 1..125 al enviar; falla por piso del ADC (≤ 14.5 °C) con antirrebote de 3 lecturas; título del Serial con fecha.
+- **Web:** con valores en vivo, aviso si la base no guarda datos hace más de 30 s.
+- **Sin resolver:** causa raíz de los saltos del LM35 (posible contacto flojo; 197 y 314.5 °C con el cable alargado); pitidos del buzzer sin estado activo; corriente de las bombas; AO del MQ-7 con multímetro; el LM35DZ llegó a 108 °C con llama (fuera de su rango de 0 a 100 °C).
+- Detalle y evidencia: `tareas.md`, tareas 6 y 11e; motivo de cada cambio en la memoria `historial-firmware-2026-11-19`.
+
+### Etapa 9: seguridad y funcionalidad v5 (2026-12-02)
+
+- Búsqueda de secretos en el repositorio y en el historial: sin llaves reales.
+- **Excepción a la base congelada aprobada por el usuario** → `supabase/migracion_v5.sql`: `intentos_pin` (S3), firma HMAC con protección contra repetición en `registrar_lectura` (S6), aviso "sin conexión" por Telegram (F4).
+- Firmware v5: TLS con certificado validado (S1), firma HMAC (S6), bombas 2/1 min (F1), estado de calor guardado (F2), autoprueba (F3), lógica en `logica.h` con 16 pruebas en `buscar_pin.ino` (F5).
+- Web: límite de intentos del PIN (S3), cabeceras estrictas y estilos aparte (S4), errores genéricos (S5), valores en vivo "sin verificar" y alarmas de la base con prioridad (S2, alternativa: los canales privados de Supabase exigen sesión iniciada).
+- Contingencias por errores del usuario final en `PLAN_CONTINGENCIAS.md`. Diodos soldados en las bombas (polaridad comprobada por el usuario).
+- Todo compila; **nada de la v5 se probó todavía en placa ni en la nube** (tareas V1–V9).
 
 ## 4. Estado de la instalación
 
@@ -142,16 +195,16 @@ Navegador ─▶ Vercel /api (secret key oculta) ─┘   · GitHub Actions keep
 | 2 | `migracion_v3.sql` | ✅ Aplicada (resultado: `schedule: 2`) |
 | 3 | Token del ESP32 en `secrets.h` | ✅ Hecho |
 | 4 | Firmware v3 subido | ✅ Compila y guarda datos |
-| 4b | `migracion_v4.sql` y volver a subir el firmware (con el caudal sin calibrar) | ✅ v4 aplicada · ⏳ confirmar que se subió el firmware |
+| 4b | `migracion_v4.sql` y volver a subir el firmware (con el caudal sin calibrar) | ✅ v4 aplicada y **verificada el 2026-11-16** (etapa 7) · ⏳ confirmar que el ESP32 tiene el firmware actual y que guarda datos (`tareas.md`, tareas 2, 3 y 23) |
 | 5 | Bot de Telegram y secretos en Vault | ✅ Hecho (llegó el mensaje de prueba) |
-| 6 | Variables en Vercel (`SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `ADMIN_PIN`, **`SUPABASE_PUBLISHABLE_KEY`**) y en `.env.local` | ⏳ **Siguiente paso** · `SUPABASE_PUBLISHABLE_KEY` ya está en `.env.local`; falta en Vercel |
-| 7 | `git commit` + `push` (Vercel publica solo) | ⏳ Pendiente: nada se ha subido todavía |
+| 6 | Variables en Vercel (`SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `ADMIN_PIN`, **`SUPABASE_PUBLISHABLE_KEY`**) y en `.env.local` | ✅ Confirmado por el usuario el 2026-11-16 (no se revisaron una por una) |
+| 7 | `git commit` + `push` (Vercel publica solo) | ✅ Commit `eead080` en `origin/main` (2026-11-16) · ⏳ comprobar que Vercel lo publicó y que la web carga sin 503 |
 | 8 | Variable `URL_APP` en GitHub y ejecutar el keepalive | ⏳ Pendiente |
 | 9 | Medir el caudal real de las bombas y ajustar `CAUDAL_ML_POR_S` y `CAPACIDAD_ML` | ⏳ Pendiente |
 | 10 | Prueba completa (checklist de `PLAN_CONTINGENCIAS.md`) | ⏳ Pendiente |
 
-> ⚠️ Hasta completar los pasos 6 y 7, **la web publicada en Vercel sigue siendo la versión antigua**.
-> ⚠️ Tras aplicar la v4, el firmware actual recibirá errores hasta que se vuelva a subir.
+> ⚠️ Falta comprobar que Vercel publicó el commit `eead080` (`tareas.md`, tarea 4).
+> ⚠️ Con la v4 aplicada, un firmware anterior a la v4 recibe errores: confirmar qué firmware tiene el ESP32.
 
 ---
 
@@ -164,14 +217,16 @@ Detector/
 ├── .env.example (versionado) · .env.local (ignorado)
 ├── .gitignore                               .env, .env*.local, secrets.h, respaldos/, .vercel
 ├── .github/workflows/keepalive.yml
+├── tareas.md                                Tareas pendientes, cada una con su prueba
+├── por_hacer.md                             Supuestos del asistente y puntos críticos
 ├── ESP32/
 │   ├── detector/ detector.ino · secrets.example.h · secrets.h (ignorado)
-│   ├── buscar_pin/ buscar_pin.ino           Sketch para todas las pruebas de hardware
-│   └── conexiones_esp32_gas.xlsx            Tabla de 33 conexiones
+│   ├── buscar_pin/ buscar_pin.ino           Sketch para todas las pruebas de hardware (hoy: prueba del LM35)
+│   └── conexiones_esp32_gas.xlsx            Tabla de 36 conexiones (actualizada el 2026-11-19: tierra en estrella, sin 100/47 µF)
 ├── supabase/
 │   ├── migracion_v2.sql   ✅ aplicada
 │   ├── migracion_v3.sql   ✅ aplicada
-│   ├── migracion_v4.sql   ⏳ pendiente
+│   ├── migracion_v4.sql   ✅ aplicada (verificada el 2026-11-16)
 │   ├── configuracion_manual.sql   Token, Telegram, pruebas, revocación
 │   └── respaldo.ps1
 ├── respaldos/ (ignorado)
@@ -190,16 +245,16 @@ Detector/
 |---|---|---|
 | Caudal de las bombas **no medido** | `CAUDAL_ML_POR_S = 0`: control de agua desactivado y bombas sin límite. **Riesgo activo de que trabajen en seco** | Vigilar el depósito a la vista; medirlo (paso 9) |
 | AOUT del MQ-7 hasta 5 V en el GPIO35 (que admite 3.3 V) | Riesgo de dañar el pin | Medir con multímetro; divisor 10k/20k y `FACTOR_DIVISOR_MQ7 = 1.5` |
-| **Ruido del LM35** (la lectura salta entre 24 y 35 °C; picos de 49–56 °C generaron alertas de calor falsas el 2026-11-13) | Activa bombas y alertas sin calor real. Se decidió **no** filtrar por software por ahora | Puesto el 47 µF en la alimentación del LM35 (2026-11-14). Falta: cerámico de 100 nF (104) entre OUT y GND; alejarlo de los relés y las bombas |
+| **Ruido del LM35** (la lectura salta entre 24 y 35 °C; picos de 49–56 °C generaron alertas de calor falsas el 2026-11-13) | Activa bombas y alertas sin calor real. **Desde el 2026-11-19 se filtra por software** (mediana, 3 lecturas, antirrebote de falla): síntomas mitigados, **causa raíz sin resolver** (etapa 8, tarea 11e). Causa observada el 2026-11-16: el largo del cable de OUT | El 47 µF se quitó el 2026-11-19 (sin dato que lo respaldara). Para el montaje final (LM35 lejos): cable UTP con OUT trenzado con GND, amortiguador **75 Ω + 1 µF** de OUT a GND según la hoja de datos (**no** un capacitor directo en OUT) y cable lejos de relés y bombas. `tareas.md`, tarea 11 |
 | Tarea de red trabada en silencio (2026-11-13, 20 min sin guardar datos; se repitió a las 16:20) | Causa probable: reutilización de la conexión TLS. Corregido: conexión nueva en cada envío, más el vigilante de red (reconexión a los 60 s, reinicio a los 180 s) | Confirmar que `[Red] OK · hace 1–6 s` se mantiene durante 30 min o más |
 | Reloj del ESP32 unos 54 s atrasado | Las lecturas recientes ahora usan la hora de Supabase | — |
 | **GPIO27 dañado** (2026-11-14: no baja a 0 V y el buzzer sonaba siempre). El buzzer se movió al **GPIO32** | Otro pin podría dañarse igual por los picos de las bombas | No usar el GPIO27; diodos y capacitor en las bombas |
-| Bombas sin diodo flyback: **riesgo aceptado** (2026-11-14, no se dispone de diodos). Los capacitores ya están puestos | Los picos al apagarlas pueden dañar otros pines (probable causa del GPIO27) y los contactos del relé | Si el buzzer o un relé se comportan raro, diagnosticar el pin con `ESP32/buscar_pin` y moverlo a uno libre (33). Poner diodos si se consiguen |
+| Bombas sin diodo flyback: era **riesgo aceptado** (2026-11-14, no se disponía de diodos). Los capacitores ya están puestos. **2026-11-16: el usuario decidió comprar los diodos** | Mientras no estén: los picos al apagarlas pueden dañar otros pines (probable causa del GPIO27) y los contactos del relé | Poner un 1N4007 en paralelo con cada bomba (franja al +); `tareas.md`, tarea 10. Si el buzzer o un relé se comportan raro, diagnosticar el pin con `ESP32/buscar_pin` y moverlo a uno libre (33) |
 | Canal en vivo público (Realtime) | Con la key publishable se pueden mostrar valores falsos en la pantalla en vivo o gastar la cuota con `mirando` falsos. La base y las alertas no se ven afectadas | Aceptado (los canales privados requieren cambiar la base). Revisar el uso de Realtime en Supabase → Usage |
 | Cuota Realtime del plan gratuito (2 millones de mensajes al mes) | ≈ 2 mensajes por segundo con la web abierta: alcanza para ≈ 270 h de pantalla abierta al mes | Cerrar la web cuando no se use; si hace falta, `VIVO_MS = 2000` en el firmware |
 | Relé que se apaga con `INPUT` | Sin probar en todos los módulos | Si se enciende, `APAGAR_RELE_CON_INPUT = false` |
 | `fecha_bolivia` | Depende de que Postgres aceptara la columna generada | Revisar que exista en Table Editor |
-| `migracion_v4.sql` y firmware v4 | No se han ejecutado ni compilado | Paso 4b |
+| Firmware del ESP32 | La v4 de la base está verificada (2026-11-16). No está confirmado que el ESP32 tenga el firmware actual ni que guarde datos; el banner todavía dice "v3" | `tareas.md`, tareas 2, 3, 19 y 23 |
 | `setInsecure()` (TLS sin validar) | Limitación del prototipo | Aceptado y documentado |
 | MQ-7 sin ciclo real de calefacción ni *burn-in* | Lecturas de CO aproximadas | No reemplaza a una alarma certificada |
 | Supabase gratuito: se pausa tras 7 días sin actividad | Mitigado con el keepalive | Paso 8 |

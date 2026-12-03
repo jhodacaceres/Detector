@@ -1,5 +1,5 @@
 // ============================================================
-//  Detector de Gas y Temperatura - ESP32 (v3)
+//  Detector de Gas y Temperatura - ESP32 (v5, 2026-12-02)
 //
 //  - Control local SIEMPRE activo (con o sin WiFi): buzzer, bombas, control de agua.
 //  - La red corre en otra tarea (core 0) y nunca bloquea las alarmas (core 1).
@@ -9,6 +9,9 @@
 //    alguien mira la web (la web avisa "mirando" cada 10 s). No se guardan en la base.
 //    Requiere la librería "WebSockets" de Markus Sattler (Gestor de librerías).
 //
+//  Seguridad (2026-12-02): TLS con certificado validado (certificados.h) y cada envío
+//  firmado con HMAC-SHA256 (HMAC_KEY en secrets.h; requiere supabase/migracion_v5.sql).
+//  Lógica pura en logica.h (probada con ESP32/buscar_pin/buscar_pin.ino).
 //  Credenciales en secrets.h (copiar desde secrets.example.h).
 //  Documentación: contexto proyecto/CONTEXTO_PROYECTO.md y PLAN_CONTINGENCIAS.md
 // ============================================================
@@ -20,9 +23,16 @@
 #include <esp_system.h>
 #include <esp_arduino_version.h>
 #include <time.h>
+#include <Preferences.h>
 #include "secrets.h"
+#include "certificados.h"
+#include "logica.h"
 
-// ---------------- Pines ----------------
+#ifndef HMAC_KEY
+#error "Falta HMAC_KEY en secrets.h (ver secrets.example.h y supabase/migracion_v5.sql)"
+#endif
+
+// ---------------- Pines ----------------        
 const int PIN_LM35   = 34;   // ADC1
 const int PIN_MQ7    = 35;   // ADC1
 const int PIN_BOMBA1 = 25;   // Relé IN1 (activo en LOW)
@@ -32,8 +42,13 @@ const int PIN_BUZZER = 32;   // Transistor NPN (HIGH = suena). Era el 27: ese pi
 // ---------------- Umbrales con histéresis ----------------
 const float TEMP_ON  = 45.0;   // °C: enciende bombas
 const float TEMP_OFF = 43.0;   // °C: apaga bombas
-const float GAS_ON   = 1.5;    // V: activa alarma de gas
-const float GAS_OFF  = 1.3;    // V: desactiva alarma de gas
+const int   LECTURAS_CALOR = 3; // lecturas seguidas necesarias para encender/apagar (≈ 3 s)
+// F1 (decisión del usuario, 2026-12-02): con calor, las bombas funcionan 2 min y descansan 1 min,
+// en ciclo mientras siga el calor. Evita que giren sin límite (caudal sin calibrar) si el LM35 falla.
+const unsigned long BOMBA_ON_MS       = 120000;
+const unsigned long BOMBA_DESCANSO_MS = 60000;
+const float GAS_ON   = 0.60;   // V reales: activa alarma de gas (2026-11-19: reposo 0.14, encendedor 0.94-1.13)
+const float GAS_OFF  = 0.45;   // V reales: desactiva alarma de gas (histéresis 0.15 V)
 
 // Divisor de tensión en el MQ-7 (AOUT puede superar 3.3 V).
 // Sin divisor: 1.0 | Con divisor 10k (arriba) / 20k (abajo): 1.5
@@ -42,7 +57,18 @@ const float FACTOR_DIVISOR_MQ7 = 1.0;
 // ---------------- Validez de los sensores ----------------
 const float TEMP_MIN_VALIDA = 1.0;     // por debajo: LM35 desconectado
 const float TEMP_MAX_VALIDA = 125.0;   // por encima: entrada flotando o sensor dañado
-const float GAS_MIN_VALIDO  = 0.01;    // por debajo: MQ-7 desconectado
+// LÍMITE CONOCIDO (2026-11-19): esta condición NUNCA se cumple. El ADC no baja de ~0.14 V y en
+// aire limpio el MQ-7 también lee 0.14 V, así que un MQ-7 desconectado NO se detecta por software.
+// Se cubre con la prueba manual del encendedor (PLAN_CONTINGENCIAS.md). Se deja por si cambia el hardware.
+const float GAS_MIN_VALIDO  = 0.01;
+// 2026-11-19: el ADC no baja de 142 mV (14.2 °C), así que TEMP_MIN_VALIDA nunca detectaba un
+// LM35 sin salida (se vieron 19 lecturas fijas en 14.2 con falla=0). Una lectura en el piso
+// cuenta como falla cruda; el antirrebote (LECTURAS_FALLA) pide 3 seguidas para avisar.
+// Limitación: con un ambiente real por debajo de ~14.5 °C también marcaría falla.
+const float TEMP_PISO_ADC   = 14.5;    // °C: en o por debajo de esto, la lectura está en el piso del ADC
+// Antirrebote de falla (2026-11-19): 3 lecturas seguidas para activar y para desactivar.
+// Sin esto, cada parpadeo generaba una alerta y un Telegram de "Normalizado".
+const int   LECTURAS_FALLA  = 3;
 
 // ---------------- Agua (depósito limitado) ----------------
 const float CAPACIDAD_ML    = 500.0;   // ajustar al depósito real
@@ -91,6 +117,10 @@ bool  bombasEncendidas = false;
 float aguaMl = CAPACIDAD_ML;
 bool  prevCalor = false, prevGas = false, prevFalla = false, prevSinAgua = false;
 unsigned long ultimaLectura = 0, ultimoEnvio = 0, ultimoTickAgua = 0;
+Histeresis  histCalor(TEMP_ON, TEMP_OFF, LECTURAS_CALOR);   // logica.h
+Antirrebote antiFalla(LECTURAS_FALLA);                      // logica.h
+CicloBombas cicloBombas(BOMBA_ON_MS, BOMBA_DESCANSO_MS);    // logica.h (F1)
+Preferences prefs;                                          // F2: estado que sobrevive a un reinicio
 
 // Compartido entre tareas (escrito por la red, leído por el loop)
 volatile unsigned long latidoRed     = 0;   // "señal de vida": la tarea de red no está trabada
@@ -104,14 +134,26 @@ QueueHandle_t colaEventos;   // cambios de estado pendientes de envío
 // ============================================================
 //  Sensores (fórmulas en uso, sin cambios)
 // ============================================================
+// Mediana de 5 lecturas (2 ms entre cada una): descarta lecturas sueltas falsas.
+// Motivo (2026-11-19): con las bombas encendidas aparecieron caídas de una sola muestra
+// (202 y 142 mV en el LM35) y antes una lectura suelta encendió las bombas. No cambia la fórmula.
+float medianaMilliVolts(int pin) {
+  int v[5];
+  for (int i = 0; i < 5; i++) {
+    v[i] = analogReadMilliVolts(pin);
+    if (i < 4) delay(2);
+  }
+  return medianaDe5(v);                     // logica.h
+}
+
 float leerTemperatura() {
-  float lectemp = analogReadMilliVolts(PIN_LM35);
-  return ((lectemp * 3.3) / 4095.0) * 100.0;
+  float lectemp = medianaMilliVolts(PIN_LM35);
+  return lectemp / 10.0;   // LM35: 10 mV/°C (TI SNIS159H). Corregido 2026-11-19: antes *3.3/4095*100 (80.6 % del real)
 }
 
 float leerGas() {
-  float lecmq7 = analogReadMilliVolts(PIN_MQ7);
-  return ((lecmq7 * 3.3) / 4095.0) * FACTOR_DIVISOR_MQ7;
+  float lecmq7 = medianaMilliVolts(PIN_MQ7);
+  return (lecmq7 / 1000.0) * FACTOR_DIVISOR_MQ7;   // V reales en el pin. Corregido 2026-11-19: antes *3.3/4095 (80.6 % del real)
 }
 
 // ============================================================
@@ -189,6 +231,9 @@ void encolarEvento() {
 }
 
 void revisarCambios() {
+  if (calor != prevCalor) {
+    prefs.putBool("calor", calor);   // F2: solo al cambiar (no en cada lectura: cuida la flash)
+  }
   if (calor != prevCalor || gas != prevGas || falla != prevFalla || sinAgua != prevSinAgua) {
     encolarEvento();
     prevCalor = calor; prevGas = gas; prevFalla = falla; prevSinAgua = sinAgua;
@@ -215,15 +260,16 @@ void cicloSensores(unsigned long ahora) {
   gasV = leerGas();
   precalentando = ahora < PRECALENTAMIENTO_MS;
 
-  bool fallaTemp = (temp < TEMP_MIN_VALIDA) || (temp > TEMP_MAX_VALIDA);
+  // Fallas CRUDAS (una sola lectura). El estado "falla" que se avisa lleva antirrebote más abajo.
+  bool fallaTemp = (temp < TEMP_MIN_VALIDA) || (temp > TEMP_MAX_VALIDA) || (temp <= TEMP_PISO_ADC);
   bool fallaGas  = !precalentando && (gasV < GAS_MIN_VALIDO);
 
   // Calor con histéresis. Si el LM35 falla, se conserva el último estado:
   // en un incendio el sensor puede quemarse y las bombas deben seguir.
-  if (!fallaTemp) {
-    if (!calor && temp > TEMP_ON)  calor = true;
-    else if (calor && temp < TEMP_OFF) calor = false;
-  }
+  // 2026-11-19: hacen falta LECTURAS_CALOR lecturas seguidas (1 por segundo) para encender
+  // o apagar. Lecturas sueltas de 46-58 °C (contacto flojo del LM35) encendieron las bombas
+  // 4 veces, y con las bombas encendidas hubo caídas sueltas que podrían apagarlas en un incendio.
+  if (!fallaTemp) calor = histCalor.actualizar(temp);   // logica.h: misma lógica, ahora probada
 
   // Gas con histéresis (no se evalúa durante el precalentamiento)
   if (precalentando || fallaGas) {
@@ -233,9 +279,16 @@ void cicloSensores(unsigned long ahora) {
     else if (gas && gasV < GAS_OFF) gas = false;
   }
 
-  falla = fallaTemp || fallaGas;
+  // Antirrebote: LECTURAS_FALLA lecturas crudas seguidas para activar y para desactivar
+  falla = antiFalla.actualizar(fallaTemp || fallaGas);   // logica.h
 
-  aplicarBombas(calor && !sinAgua);
+  // F1: ciclo 2 min encendidas / 1 min de descanso mientras haya calor
+  bool descansoAntes = cicloBombas.enDescanso;
+  bool encender = cicloBombas.actualizar(calor && !sinAgua, ahora);
+  if (cicloBombas.enDescanso != descansoAntes)
+    Serial.println(cicloBombas.enDescanso ? ">> Bombas en DESCANSO (1 min): sigue el calor"
+                                          : ">> Bombas REANUDAN (2 min)");
+  aplicarBombas(encender);
   revisarCambios();
 
   Lectura vivo = armarLectura();
@@ -280,17 +333,39 @@ int llamarRPC(WiFiClientSecure& cliente, const char* funcion, const String& cuer
     if (respuesta) *respuesta = cuerpoResp;
     if (codigo >= 300) Serial.printf("[Supabase] %s -> HTTP %d: %s\n", funcion, codigo, cuerpoResp.c_str());
   } else {
-    Serial.printf("[Supabase] %s -> error de conexión (%d)\n", funcion, codigo);
+    char err[96] = "";
+    cliente.lastError(err, sizeof(err));   // con S1, un certificado inválido aparece aquí
+    Serial.printf("[Supabase] %s -> error de conexión (%d) %s\n", funcion, codigo, err);
   }
   http.end();
   cliente.stop();   // cerrar siempre: la próxima llamada abre una conexión limpia
   return codigo;
 }
 
-bool enviarLectura(WiFiClientSecure& cliente, const Lectura& l) {
+// Devuelve 1 = guardado, 0 = falló (reintentar), -1 = la base rechazó el dato (descartar).
+// 2026-11-19: un evento con 314.5 °C (fuera del rango -50..300 de registrar_lectura) volvía
+// con HTTP 400 y, al reintentarse para siempre, bloqueaba todos los envíos siguientes.
+// Solo se descarta con 400 (dato inválido, errcode 22003). 429 y errores de conexión se reintentan.
+int enviarLectura(WiFiClientSecure& cliente, const Lectura& l) {
+  // S6: la firma necesita la hora real (NTP). Sin hora todavía, se reintenta más tarde.
+  time_t ts = time(nullptr);
+  if (ts < 1700000000) return 0;
+  char tempTxt[16], gasTxt[16], cadena[128], firma[65];
+  snprintf(tempTxt, sizeof(tempTxt), "%.2f", limitar(l.temp, TEMP_MIN_VALIDA, TEMP_MAX_VALIDA));
+  snprintf(gasTxt,  sizeof(gasTxt),  "%.2f", l.gas_v);
+  cadenaFirma(cadena, sizeof(cadena), (uint32_t)ts, tempTxt, gasTxt,
+              l.calor, l.gas, l.falla, l.sin_agua, l.precalentando);
+  if (!firmaHmac(HMAC_KEY, cadena, firma)) { Serial.println("[Red] No se pudo calcular la firma HMAC"); return 0; }
+
   String json = "{\"p_token\":\"" + String(DEVICE_TOKEN) + "\"";
-  json += ",\"p_temperatura\":"   + String(l.temp, 2);
-  json += ",\"p_gas\":"           + String(l.gas_v, 2);
+  json += ",\"p_ts\":" + String((uint32_t)ts);
+  json += ",\"p_firma\":\"" + String(firma) + "\"";
+  // 2026-11-19: una lectura imposible (p. ej. 314.5 °C) hacía que la base rechazara el registro
+  // (rango -50..300) y el evento de falla nunca llegaba: sin alerta ni Telegram. Fuera del rango
+  // válido del sensor se envía limitada a [TEMP_MIN_VALIDA, TEMP_MAX_VALIDA] (1..125); el valor
+  // límite no es una medición, la marca de falla indica que la lectura es inválida.
+  json += ",\"p_temperatura\":"   + String(tempTxt);   // mismo texto que se firmó
+  json += ",\"p_gas\":"           + String(gasTxt);
   json += ",\"p_calor\":"         + String(b(l.calor));
   json += ",\"p_alerta_gas\":"    + String(b(l.gas));
   json += ",\"p_falla\":"         + String(b(l.falla));
@@ -318,7 +393,13 @@ bool enviarLectura(WiFiClientSecure& cliente, const Lectura& l) {
   json += "}";
 
   int codigo = llamarRPC(cliente, "registrar_lectura", json, nullptr);
-  return codigo >= 200 && codigo < 300;
+  if (codigo >= 200 && codigo < 300) return 1;
+  if (codigo == 400) {
+    Serial.printf("[Red] Dato rechazado por la base (temp %.1f, gas %.2f): se descarta para no bloquear los envíos\n",
+                  l.temp, l.gas_v);
+    return -1;
+  }
+  return 0;
 }
 
 void revisarComandos(WiFiClientSecure& cliente) {
@@ -342,7 +423,9 @@ void revisarComandos(WiFiClientSecure& cliente) {
 
 void tareaRed(void* parametro) {
   WiFiClientSecure cliente;
-  cliente.setInsecure();          // prototipo: sin validar el certificado
+  // S1 (2026-12-02): se valida el certificado de Supabase con las autoridades raíz de certificados.h.
+  // Antes era setInsecure(): alguien en la misma red podía interceptar el token.
+  cliente.setCACert(CA_SUPABASE);
   cliente.setHandshakeTimeout(5);
 
   bool ntpConfigurado = false;
@@ -374,6 +457,13 @@ void tareaRed(void* parametro) {
       configTime(-4 * 3600, 0, "pool.ntp.org", "time.google.com");   // Bolivia: UTC-4
       ntpConfigurado = true;
     }
+    // S1 y S6 necesitan la hora real (validez del certificado y firma). Sin hora no se envía.
+    if (time(nullptr) < 1700000000) {
+      static bool avisado = false;
+      if (!avisado) { Serial.println("[Red] Esperando la hora por NTP (necesaria para TLS y la firma)"); avisado = true; }
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
 
     if (espera > 0 && millis() - inicioEspera < espera) {
       vTaskDelay(pdMS_TO_TICKS(200));
@@ -386,16 +476,25 @@ void tareaRed(void* parametro) {
     // 1. Eventos pendientes (incluye los guardados mientras no había red)
     while (ok && xQueueReceive(colaEventos, &l, 0) == pdTRUE) {
       latidoRed = millis();
-      ok = enviarLectura(cliente, l);
-      if (!ok) xQueueSendToFront(colaEventos, &l, 0);
-      else { ultimoEnvioOk = millis(); vTaskDelay(pdMS_TO_TICKS(1100)); }   // la RPC acepta 1 envío por segundo
+      int r = enviarLectura(cliente, l);
+      if (r == 0) { ok = false; xQueueSendToFront(colaEventos, &l, 0); }   // reintentar más tarde
+      else {                                                               // guardado (1) o descartado (-1)
+        if (r == 1) ultimoEnvioOk = millis();
+        vTaskDelay(pdMS_TO_TICKS(1100));   // la RPC acepta 1 envío por segundo
+      }
     }
 
     // 2. Última lectura periódica
     latidoRed = millis();
     if (ok && xQueueReceive(colaUltima, &l, 0) == pdTRUE) {
-      ok = enviarLectura(cliente, l);
-      if (ok) { ultimoEnvioOk = millis(); vTaskDelay(pdMS_TO_TICKS(1100)); }
+      int r = enviarLectura(cliente, l);
+      if (r == 0) ok = false;
+      else {
+        if (r == 1 && ultimoEnvioOk == 0)   // F3: primera vez que todo el camino funciona
+          Serial.println("AUTOPRUEBA red: WiFi OK · hora NTP OK · TLS con certificado OK · firma aceptada");
+        if (r == 1) ultimoEnvioOk = millis();
+        vTaskDelay(pdMS_TO_TICKS(1100));
+      }
     }
     latidoRed = millis();
 
@@ -473,7 +572,8 @@ void tareaVivo(void* parametro) {
       continue;
     }
     if (!iniciado) {
-      ws.beginSSL(host.c_str(), 443, ruta.c_str(), "", "");   // sin validar certificado (prototipo)
+      if (time(nullptr) < 1700000000) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }   // TLS necesita la hora
+      ws.beginSslWithCA(host.c_str(), 443, ruta.c_str(), CA_SUPABASE, "");   // S1: certificado validado
       ws.onEvent(alEventoVivo);
       ws.setReconnectInterval(5000);
       iniciado = true;
@@ -581,7 +681,24 @@ void setup() {
 
   Serial.begin(115200);
   delay(200);
-  Serial.printf("\n=== Detector v3 ===\nMotivo del reinicio: %s\n", motivoReinicio());
+  // Cambiar la fecha en cada cambio de firmware: así el Serial muestra qué versión corre en la placa.
+  Serial.printf("\n=== Detector v5 · 2026-12-02 (TLS validado + firma HMAC + bombas 2/1 min + estado guardado + autoprueba) ===\nMotivo del reinicio: %s\n", motivoReinicio());
+
+  // F2: recuperar el estado de calor (p. ej. un reinicio por caída de tensión en medio de un incendio)
+  prefs.begin("detector", false);
+  if (prefs.getBool("calor", false)) {
+    histCalor.estado = true;
+    calor = prevCalor = true;
+    Serial.println("F2: había CALOR antes del reinicio -> bombas de nuevo encendidas; se apagan con 3 lecturas < 43 °C");
+  }
+
+  // F3: autoprueba de sensores (la de red se informa con el primer envío aceptado)
+  {
+    int mvT = (int)medianaMilliVolts(PIN_LM35), mvG = (int)medianaMilliVolts(PIN_MQ7);
+    bool lm35ok = mvT / 10.0 > TEMP_PISO_ADC && mvT / 10.0 < TEMP_MAX_VALIDA;
+    Serial.printf("AUTOPRUEBA sensores: LM35 %s (%d mV = %.1f C) · MQ-7 %.2f V (precalentando; desconectado no se detecta)\n",
+                  lm35ok ? "OK" : "REVISAR: en el piso del ADC o fuera de rango", mvT, mvT / 10.0, mvG / 1000.0);
+  }
 
   colaUltima  = xQueueCreate(1, sizeof(Lectura));
   colaEventos = xQueueCreate(MAX_EVENTOS, sizeof(Lectura));

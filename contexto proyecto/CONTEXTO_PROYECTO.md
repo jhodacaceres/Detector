@@ -2,7 +2,9 @@
 
 > Este archivo da contexto a una IA o asistente sobre el estado del proyecto.
 > Las credenciales se muestran como marcadores `<...>`. Los valores reales están **solo** en `ESP32/detector/secrets.h`, `.env.local` y las variables de entorno de Vercel, todos fuera de git.
-> Última actualización: 2026-11-13 (v3).
+> Última actualización: 2026-11-16 (base de datos v4, verificada el 2026-11-16).
+> **2026-12-02 · v5 (en código, sin probar):** `supabase/migracion_v5.sql` (excepción aprobada a la base congelada), firmware con `certificados.h` (TLS validado) y `logica.h` (lógica probada por `buscar_pin.ino`), firma HMAC (`HMAC_KEY` en `secrets.h`), bombas 2/1 min, estilos en `styles.css`. Detalle y pasos: [`SEGURIDAD_Y_ESTANDARES.md`](SEGURIDAD_Y_ESTANDARES.md).
+> Estado e historial: [`ESTADO_Y_HISTORIAL.md`](ESTADO_Y_HISTORIAL.md). Tareas pendientes: [`../tareas.md`](../tareas.md).
 > Ver también: [`PLAN_CONTINGENCIAS.md`](PLAN_CONTINGENCIAS.md).
 
 ## 1. Qué es
@@ -52,21 +54,27 @@ Detector/
 ├── vercel.json                # Encabezados de seguridad (CSP, etc.)
 ├── .env.example               # Plantilla de variables (versionada)
 ├── .env.local                 # Valores reales (IGNORADO)
-├── .gitignore                 # .env, .env*.local, secrets.h, respaldos/, .vercel
+├── .gitignore                 # .env, .env*.local, secrets.h, *.rar/*.zip/*.7z, ESP32/proteus/, respaldos/, .vercel
 ├── .github/workflows/keepalive.yml
 ├── ESP32/
 │   ├── detector/
-│   │   ├── detector.ino       # Firmware v3
+│   │   ├── detector.ino       # Firmware v4 (el título del Monitor Serie dice "Detector v4 · fecha (cambios)")
 │   │   ├── secrets.example.h  # Plantilla de credenciales
 │   │   └── secrets.h          # Credenciales reales (IGNORADO)
+│   ├── buscar_pin/
+│   │   └── buscar_pin.ino     # Sketch para TODAS las pruebas de hardware (hoy: prueba del LM35)
 │   └── conexiones_esp32_gas.xlsx
 ├── supabase/
 │   ├── migracion_v2.sql       # Ya aplicada
-│   ├── migracion_v3.sql       # Seguridad, eventos, Telegram, comandos, retención
+│   ├── migracion_v3.sql       # Seguridad, eventos, Telegram, comandos, retención (aplicada)
+│   ├── migracion_v4.sql       # Normalización (aplicada y verificada el 2026-11-16)
 │   ├── configuracion_manual.sql  # Token del dispositivo, Telegram, pruebas
 │   └── respaldo.ps1           # pg_dump con rotación (8 respaldos)
+├── tareas.md                  # Tareas pendientes, cada una con su prueba
+├── por_hacer.md               # Supuestos del asistente y puntos críticos
 └── contexto proyecto/
     ├── CONTEXTO_PROYECTO.md   # Este archivo
+    ├── ESTADO_Y_HISTORIAL.md  # Estado actual, decisiones e historial
     ├── PLAN_CONTINGENCIAS.md
     └── GUIA_PUESTA_EN_MARCHA.md  # Pasos de instalación en orden
 ```
@@ -78,16 +86,16 @@ Repositorio: GitHub `jhodacaceres/Detector`, rama `main`. Cada push a GitHub pub
 | Componente | Detalle |
 |---|---|
 | ESP32 | Con WiFi de 2.4 GHz. ADC1: GPIO34 y GPIO35, que funcionan con el WiFi activo |
-| LM35 | Temperatura, 10 mV/°C, alimentado a 5 V (su salida nunca supera 1.5 V) |
+| LM35 | Temperatura, 10 mV/°C, alimentado desde **VIN** (la hoja de datos pide de 4 a 30 V; **no** usar 3V3). Su salida nunca supera 1.5 V. Rango según la variante (hoja de datos): LM35 metálico −55 a 150 °C; en plástico TO-92 solo LM35C/CA (−40 a 110 °C) o LM35D (desde 0 °C, ~100 °C). **Variante en uso: LM35DZ (0 a ~100 °C)**, confirmada por el usuario el 2026-11-17. Con la fórmula del proyecto, 100 °C reales se leen como ~81. **El cable de OUT capta ruido** (comprobado el 2026-11-16: con 30 cm la lectura saltaba hasta 20 °C en 10 s; junto al GPIO34, menos de 2 °C) |
 | MQ-7 | Módulo con R1–R4 y C2–C3, AOUT a GPIO35, alimentado a 5 V |
 | Relé | Módulo de 2 canales **SRD-05VDC-SL-C**, VCC a 5 V, activo en LOW |
 | Bombas | 2 bombas de agua de 5 V conectadas a COM/NO de cada relé |
 | Depósito | **500 ml** como referencia mínima; en un caso real la capacidad la define el usuario |
 | Buzzer | Mediante transistor NPN y resistor de 1 kΩ en GPIO32 |
-| Fuente | **Cargador de pared de 5 V** (cable USB adaptado) al riel de 5 V y GND común. El ESP32 además va por USB a la PC para el Monitor Serie. **Un puerto USB de PC no alcanza para las bombas** (entrega 500–900 mA): el ESP32 se reinicia al arrancarlas |
-| Capacitores (electrolíticos, puestos el 2026-11-14) | **470 µF** en los rieles junto a la entrada de la fuente (pico de arranque de las bombas) · **100 µF** junto a VCC/GND del relé · **100 µF** junto al buzzer · **47 µF** entre VCC y GND del LM35 (nunca en OUT). Pata larga (+) al riel de 5 V, franja (−) a GND |
-| Sin diodos flyback | **Decisión del proyecto: no se ponen** (no se dispone de ellos). Riesgo aceptado: los picos de las bombas pueden dañar pines del ESP32 o los contactos del relé. Los capacitores lo reducen. Si se consiguen, cualquier 1N4001–1N4007 sirve (en paralelo con cada bomba, franja al +) |
-| Pendiente | Cerámico **104 (100 nF)** entre OUT y GND del LM35 |
+| Fuente | **Cargador de pared de 5 V y 0.7 A** (confirmado el 2026-11-17; la planilla de conexiones dice "2 A o más", que no se cumple: se comprará uno de 2 A o más) (cable USB adaptado) al riel de 5 V y GND común. El ESP32 además va por USB a la PC para el Monitor Serie. **Un puerto USB de PC no alcanza para las bombas** (entrega 500–900 mA): el ESP32 se reinicia al arrancarlas |
+| Capacitores | **470 µF** junto a la entrada del cargador, − en el punto estrella (pico de arranque de las bombas) · **1 µF** cerámico + 67 Ω de OUT del LM35 a GND (amortiguador, hoja de TI). **2026-11-19: el usuario quitó los dos de 100 µF (relé y buzzer) y el de 47 µF (LM35)**: nunca se midió su efecto y no había dato que los respaldara; las pruebas posteriores mostraron que buzzer y bobinas de relé no afectan la lectura |
+| Diodos flyback | Hasta el 2026-11-16 eran riesgo aceptado (no se disponía de ellos). **Ahora se compran:** un 1N4007 (sirve 1N4001–1N4007) en paralelo con cada bomba, franja al +. Mientras no estén, los picos de las bombas pueden dañar pines del ESP32 o los contactos del relé |
+| Pendiente: LM35 a distancia | En el montaje final el LM35 va lejos del ESP32, cerca del fuego. Según la hoja de datos de TI (SNIS159H, 8.1.1), el LM35 solo soporta 50 pF de carga: usar cable de **par trenzado** (OUT con GND), un **amortiguador R-C de 75 Ω en serie con 1 µF** de OUT a GND junto al sensor y el cable lejos de relés y bombas. **No** poner un capacitor directo entre OUT y GND (corrige la indicación anterior de 100 nF). Nunca dentro de la llama |
 
 ### Pines
 
@@ -99,7 +107,7 @@ Repositorio: GitHub `jhodacaceres/Detector`, rama `main`. Cada push a GitHub pub
 | 26 | Relé IN2 → bomba 2 | Igual que el GPIO25 |
 | 32 | Buzzer | `HIGH` = suena. **El GPIO27 de esta placa está dañado** (no baja a 0 V, el buzzer sonaba siempre): no usarlo |
 
-La tabla completa de conexiones está en `ESP32/conexiones_esp32_gas.xlsx` (33 conexiones, incluidos los capacitores).
+La tabla completa de conexiones está en `ESP32/conexiones_esp32_gas.xlsx` (36 conexiones desde el 2026-11-19: tierra en estrella, sin los capacitores de 100 µF y 47 µF, diodos de las bombas, cable UTP y amortiguador del LM35).
 
 **¿Por qué el relé se apaga con `INPUT`?** El módulo funciona a 5 V y el ESP32 entrega solo 3.3 V en HIGH, lo que a veces no alcanza para apagarlo. En alta impedancia no circula corriente y el relé se apaga con seguridad. Además, al arrancar los pines ya son entradas, así que las bombas empiezan apagadas. Si un módulo se encendiera con `INPUT`, se cambia `APAGAR_RELE_CON_INPUT = false`.
 
@@ -108,13 +116,14 @@ La tabla completa de conexiones está en `ESP32/conexiones_esp32_gas.xlsx` (33 c
 ### Fórmulas en uso (no modificar sin acordarlo)
 
 ```cpp
-temp      = ((analogReadMilliVolts(34) * 3.3) / 4095.0) * 100.0;                     // °C
-valor_mq7 = ((analogReadMilliVolts(35) * 3.3) / 4095.0) * FACTOR_DIVISOR_MQ7;        // V
+temp      = analogReadMilliVolts(34) / 10.0;                                          // °C (desde 2026-11-19)
+valor_mq7 = (analogReadMilliVolts(35) / 1000.0) * FACTOR_DIVISOR_MQ7;               // V (desde 2026-11-19)
 ```
 
 - `analogReadMilliVolts()` ya devuelve milivoltios calibrados con los datos de fábrica del chip. Esos datos se graban una sola vez en la memoria **eFuse** del ESP32.
-- La escala `3.3/4095` corresponde a `analogRead()` (valor crudo de 0 a 4095). Al aplicarla sobre milivoltios, **los valores salen alrededor de un 20 % más bajos** que los reales (25 °C reales se ven como unos 20 °C).
-- **Se mantienen así por decisión del proyecto.** Los umbrales están expresados en esta misma escala.
+- La escala `3.3/4095` corresponde a `analogRead()` (valor crudo de 0 a 4095). Al aplicarla sobre milivoltios, **los valores salen al 80.6 % de los reales**.
+- **2026-11-19: la temperatura se corrigió a `mV / 10`** por pedido del usuario (LM35 = 10 mV/°C, hoja de datos TI SNIS159H). Desde ahí `TEMP_ON = 45` significa 45 °C reales (antes ≈ 56 °C reales). Los datos de temperatura guardados antes de esa fecha en Supabase están en la escala vieja (× 0.806).
+- **2026-11-19: el gas también se corrigió a `mV / 1000`** (voltios reales en el pin, aprobado por el usuario). Umbrales elegidos por el usuario el mismo día con lecturas limpias (reposo 0.14 V; encendedor 0.94–1.13 V): **`GAS_ON = 0.60`, `GAS_OFF = 0.45`**. Es un umbral de **demostración con encendedor**, no equivale a ppm de CO (sensor sin calibrar). Falta confirmar el pico con el multímetro (tarea 6). Los datos de gas anteriores están en la escala vieja (× 0.806).
 - `FACTOR_DIVISOR_MQ7 = 1.0`. Si se agrega un divisor de 10k/20k, pasa a `1.5`.
 - **Historia:** V1 (commit `6cbd540`) usaba `temp = (mV − 78.05)/8.627` y el gas como Rs/R0 con `R0 = 1655` (`gas = ratio < 10`). Ya no se usa.
 
@@ -122,8 +131,11 @@ valor_mq7 = ((analogReadMilliVolts(35) * 3.3) / 4095.0) * FACTOR_DIVISOR_MQ7;   
 
 | Señal | Activa | Desactiva |
 |---|---|---|
-| Calor (bombas) | `temp > 45` | `temp < 43` |
-| Gas (buzzer) | `valor_mq7 > 1.5` | `valor_mq7 < 1.3` |
+| Calor (bombas) | `temp > 45` en **3 lecturas seguidas** (desde 2026-11-19) | `temp < 43` en 3 lecturas seguidas |
+| Gas (buzzer) | `valor_mq7 > 0.60` | `valor_mq7 < 0.45` |
+| Falla de sensor (2 pitidos/s) | 3 lecturas seguidas con `temp ≤ 14.5` (piso del ADC), `< 1` o `> 125` (antirrebote desde 2026-11-19) | 3 lecturas seguidas válidas |
+
+Con falla del LM35, la temperatura se envía a la base **limitada a 1..125** (la base rechaza fuera de −50..300). Un MQ-7 desconectado **no se detecta** por software: se revisa con la prueba del encendedor.
 
 ### Estados y comportamiento
 
@@ -277,8 +289,8 @@ alertas: para siempre (con su "foto" de valores)
 | AOUT del MQ-7 por debajo de 3.3 V | Medirlo con un multímetro en presencia de gas; si lo supera, usar un divisor |
 | `fecha_bolivia` como columna generada | Si la migración muestra el aviso "No se pudo crear", no existe |
 | La key `sb_publishable` funciona también en `Authorization: Bearer` | Funciona en la práctica (la v2 llegó hasta RLS) |
-| Compilación del firmware | No compilado en este equipo (no hay arduino-cli): compilar en el Arduino IDE |
-| SQL de v3 | No ejecutado todavía contra la base real |
+| Compilación del firmware | Compila con el arduino-cli del Arduino IDE (`esp32:esp32:esp32`, núcleo 3.3.4), verificado el 2026-11-19. Compilar no prueba que funcione: las pruebas en placa están en `tareas.md` |
+| SQL de la base | v4 aplicada y verificada contra la base real (tarea 1 de `tareas.md`). Esquema congelado |
 
 ## 10. Historial
 
