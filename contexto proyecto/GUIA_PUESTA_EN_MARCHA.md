@@ -104,7 +104,8 @@ Tiempo aproximado: 45–60 minutos.
    |---|---|
    | `SUPABASE_URL` | `https://<tu-proyecto>.supabase.co` (Supabase → Project Settings → API) |
    | `SUPABASE_SECRET_KEY` | la key `sb_secret_...` |
-   | `ADMIN_PIN` | una frase de 8 caracteres o más (es el PIN del botón Reiniciar) |
+   | `ADMIN_PIN` | una frase de 12 caracteres o más (es el PIN del botón Reiniciar) |
+   | `IP_PEPPER` | 32+ caracteres al azar, distintos de cualquier otra clave (protege las IP guardadas en `intentos_pin`) |
    | `SUPABASE_PUBLISHABLE_KEY` | la key `sb_publishable_...` (la misma de `secrets.h`; activa los valores en vivo) |
 
 3. Escribe los mismos valores en `.env.local`.

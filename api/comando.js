@@ -4,7 +4,9 @@
 const crypto = require("crypto");
 const { configuracion, consultar } = require("./_supabase");
 
-const PIN_MIN = 8;            // PIN corto = fácil de adivinar
+const PIN_MIN = 12;           // PIN corto = fácil de adivinar (2026-12-02: de 8 a 12, recomendación S7)
+const PIN_MAX = 128;          // nadie escribe más; evita procesar cuerpos enormes
+const PEPPER_MIN = 32;        // largo mínimo de IP_PEPPER
 const ESPERA_MIN_S = 30;      // anti-abuso entre comandos
 const VIGENCIA_S = 120;       // el ESP32 ignora comandos más viejos
 // S3 (2026-12-02): límite de intentos guardado en la base (tabla intentos_pin, migracion_v5.sql).
@@ -20,12 +22,15 @@ function pinCorrecto(recibido, esperado) {
   return crypto.timingSafeEqual(a, b);
 }
 
-// IP del cliente según Vercel (documentación de cabeceras de Vercel). Se guarda solo su SHA-256.
-function hashIp(req) {
+// IP del cliente según Vercel (documentación de cabeceras de Vercel).
+// 2026-12-02: se guarda su HMAC-SHA256 con la clave IP_PEPPER (solo en Vercel), no un SHA-256 simple:
+// hay unos 4 300 millones de IPv4, así que un SHA-256 sin clave se revierte probándolas todas.
+// Sin la clave, la tabla intentos_pin no sirve para averiguar ninguna IP.
+function hashIp(req, pepper) {
   const h = req.headers || {};
   const ip = String(h["x-vercel-forwarded-for"] || h["x-real-ip"] || h["x-forwarded-for"] || "desconocida")
     .split(",")[0].trim();
-  return crypto.createHash("sha256").update(ip).digest("hex");
+  return crypto.createHmac("sha256", pepper).update(ip).digest("hex");
 }
 
 async function contarFallos(cfg, ipHash) {
@@ -54,13 +59,16 @@ module.exports = async function handler(req, res) {
 
   const cfg = configuracion();
   const adminPin = process.env.ADMIN_PIN;
-  if (!cfg || !adminPin || adminPin.length < PIN_MIN) {
-    console.error(`Configuración incompleta: faltan variables o ADMIN_PIN tiene menos de ${PIN_MIN} caracteres`);
+  const pepper = process.env.IP_PEPPER;
+  if (!cfg || !adminPin || adminPin.length < PIN_MIN || !pepper || pepper.length < PEPPER_MIN) {
+    console.error(`Configuración incompleta: faltan variables, ADMIN_PIN tiene menos de ${PIN_MIN} caracteres ` +
+                  `o IP_PEPPER tiene menos de ${PEPPER_MIN}`);
     return res.status(503).json({ ok: false, mensaje: "Servicio no disponible" });   // S5: sin detalles
   }
 
   const pin = req.body && typeof req.body.pin === "string" ? req.body.pin : "";
-  const ipHash = hashIp(req);
+  if (pin.length > PIN_MAX) return res.status(400).json({ ok: false, mensaje: "PIN incorrecto" });
+  const ipHash = hashIp(req, pepper);
 
   // S3: antes de comparar el PIN se revisa si esta IP (o el total) superó el límite.
   // Si la base no responde, se rechaza (falla cerrada): sin límite no se acepta ningún PIN.

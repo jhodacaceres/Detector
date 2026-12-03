@@ -256,7 +256,7 @@ alertas: para siempre (con su "foto" de valores)
 
 ## 7. Web (Vercel)
 
-- **Variables de entorno en Vercel:** `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `ADMIN_PIN` (8 caracteres o más) y `SUPABASE_PUBLISHABLE_KEY` (la misma key pública del ESP32; habilita los valores en vivo). Las mismas van en `.env.local` para trabajar en local.
+- **Variables de entorno en Vercel:** `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `ADMIN_PIN` (12 caracteres o más), `IP_PEPPER` (32+ caracteres al azar) y `SUPABASE_PUBLISHABLE_KEY` (la misma key pública del ESP32; habilita los valores en vivo). Las mismas van en `.env.local` para trabajar en local.
 - `GET /api/estado`:
   - Devuelve `{ ultimo, alertas[5], servidor, vivo }`. `vivo` = `{ url, key publishable }` para el canal en vivo, o `null` si falta `SUPABASE_PUBLISHABLE_KEY` (la web funciona igual, solo con lo guardado). La secret key nunca sale del servidor.
   - Lo cachea la CDN durante 2 s.

@@ -105,11 +105,11 @@ Aplicado en el código; **falta probarlo en placa y en la nube** (pasos en la se
 |---|---|---|---|
 | S1 | ✅ Aplicado | `setCACert(CA_SUPABASE)` en HTTPS y `beginSslWithCA` en el WebSocket. Paquete con GTS Root R4, GTS Root R1 y GlobalSign Root CA; validado contra la conexión real con openssl (código 0). Sin hora NTP no se conecta, porque la validación la necesita | `ESP32/detector/certificados.h`, `detector.ino` |
 | S2 | ⚠️ Alternativa | **Canal privado no posible:** según la documentación de Supabase, los canales privados son solo para clientes con sesión iniciada y el servidor ignora las llaves `sb_*` como token. Se aplicó la alternativa: la web dice "en vivo (sin verificar)", descarta valores imposibles y, **si la base tiene una alarma reciente, la muestra aunque el valor en vivo diga "normal"**: un valor falso no puede ocultar un peligro, pero sí podría mostrar una falsa alarma. Para hacerlo completo haría falta un login (Supabase Auth) en la web y en el ESP32 | `app.js` |
-| S3 | ✅ Aplicado | Tabla `intentos_pin` (SHA-256 de la IP, sin guardar la IP). Máximo 5 fallos por IP y 30 en total en 15 min; después responde 429. Si la base no responde, no se acepta ningún PIN (falla cerrada). Limpieza diaria por cron | `supabase/migracion_v5.sql`, `api/comando.js` |
+| S3 | ✅ Aplicado y probado (V7) | Tabla `intentos_pin` (HMAC-SHA256 de la IP con la clave `IP_PEPPER`, sin guardar la IP; hasta el 2026-12-02 era SHA-256 simple, reversible probando las ~4 300 millones de IPv4). Máximo 5 fallos por IP y 30 en total en 15 min; después responde 429. Si la base no responde, no se acepta ningún PIN (falla cerrada). Limpieza diaria por cron | `supabase/migracion_v5.sql`, `api/comando.js` |
 | S4 | ✅ Aplicado | `connect-src` solo con el host exacto del proyecto, `Strict-Transport-Security`, estilos en `styles.css` y sin `'unsafe-inline'` | `vercel.json`, `index.html`, `styles.css` |
 | S5 | ✅ Aplicado | Los 503 dicen "Servicio no disponible"; el detalle queda solo en los logs de Vercel | `api/estado.js`, `api/comando.js` |
 | S6 | ✅ Aplicado | Cada envío lleva `p_ts` (hora Unix) y `p_firma` = HMAC-SHA256(`ts|temp|gas|calor|alerta_gas|falla|sin_agua|precalentando`). La base exige la firma correcta, una hora a ±120 s y siempre creciente (contra repeticiones). Clave en Vault (`hmac_dispositivo_<id>`) y en `secrets.h` (`HMAC_KEY`). **Límite:** la clave vive en la misma flash que el token: protege la integridad y contra repeticiones, no contra el robo físico | `migracion_v5.sql`, `logica.h`, `detector.ino`, `secrets.example.h` |
-| S7 | 👤 Del usuario | Pasos abajo (configuración de cuentas; no se hace con código) | — |
+| S7 | ✅ Hecho por el usuario (V9) | Pasos abajo (configuración de cuentas; no se hace con código). `ADMIN_PIN` ahora exige 12 caracteres en el código | `api/comando.js` |
 | F1 | ✅ Aplicado | Bombas 2 min encendidas / 1 min de descanso mientras haya calor (decisión del usuario) | `logica.h` (`CicloBombas`), `detector.ino` |
 | F2 | ✅ Aplicado | `calor` se guarda en la memoria permanente (NVS) solo cuando cambia; al arrancar, si había calor, las bombas vuelven de inmediato. El ciclo 2/1 empieza de nuevo | `detector.ino` |
 | F3 | ✅ Aplicado | Autoprueba: sensores al arrancar; red (WiFi, hora, TLS, firma) con el primer envío aceptado | `detector.ino` |
@@ -120,9 +120,10 @@ Aplicado en el código; **falta probarlo en placa y en la nube** (pasos en la se
 
 ### S7: pasos para el usuario (configuración de cuentas)
 1. **Supabase:** Account → Security → activar MFA (doble factor). Revisar quién tiene acceso a la organización.
-2. **Vercel:** Account Settings → Authentication → doble factor. En Project → Settings → Environment Variables, marcar `SUPABASE_SECRET_KEY` y `ADMIN_PIN` como **Sensitive**.
+2. **Vercel:** Account Settings → Authentication → doble factor. En Project → Settings → Environment Variables, marcar `SUPABASE_SECRET_KEY`, `ADMIN_PIN` e `IP_PEPPER` como **Sensitive**.
 3. **GitHub:** Settings → Password and authentication → doble factor. En el repositorio, si es público: Settings → Code security → activar **Secret scanning** y **Push protection**.
-4. **ADMIN_PIN:** 12 caracteres o más y no compartirlo por chat.
+4. **ADMIN_PIN:** 12 caracteres o más (el código rechaza menos desde el 2026-12-02) y no compartirlo por chat.
+6. **IP_PEPPER:** 32+ caracteres al azar, distinta de la clave HMAC del ESP32. Si se cambia, los conteos de intentos de los últimos 15 min se reinician (no es grave).
 5. Guardar en un lugar seguro (no en el repositorio) el token del dispositivo y la clave HMAC.
 
 ## 6. Puesta en marcha de la v5 (en este orden; si se salta un paso, el ESP32 deja de guardar datos)
